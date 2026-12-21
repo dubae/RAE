@@ -1,0 +1,197 @@
+\PassOptionsToPackage{numbers,compress}{natbib}
+\documentclass{article}
+\usepackage{neurips_2025}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{amsfonts,amsmath}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+
+\newcommand{\dc}{\Delta_{\mathrm{c}}}   % coarse-structure RMSE increase
+\newcommand{\dd}{\Delta_{\mathrm{d}}}   % detail RMSE increase
+\newcommand{\FTSEtwenty}{TBD} % FID-10K of Enc-FT+SE at 20k iterations (filled from the run log)
+\newcommand{\FTSEabs}{TBD}    % "Enc-FT / Enc-FT+SE" FIDs at 20k for the abstract
+
+\title{Where Does the RAE Decoder Look?\\High-Frequency Dependence and Scale Equivariance\\in Representation Autoencoders}
+
+\author{Anonymous Author(s)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Representation autoencoders (RAEs) define the latent space of a diffusion model with a frozen vision encoder and a trained pixel decoder.
+We ask which image structures the RAE decoder reads from the high spatial frequencies of the latent grid, and whether scale equivariance (SE) can reduce that dependence.
+Using blockwise DCT spectra and band-attenuation probes on DINOv2-B, MAE-B and SigLIP2-B RAEs, we find that all three latents carry far more high-frequency amplitude than RGB, and that removing the top third of latent frequencies mainly corrupts \emph{coarse} image structure rather than fine detail; MAE-B is the most dependent.
+Adding an SE loss to the decoder alone cuts the coarse-structure error caused by removing the high band by 19\% (paired 95\% CI $[-0.76,-0.47]$ RMSE) at a $0.04$\,dB PSNR cost, but leaves the latent spectrum unchanged.
+Letting SE reach the encoder lowers the high-band energy relative to reconstruction-only fine-tuning (0.238$\rightarrow$0.176) and speeds up early DiT training, yet fine-tuning the encoder without a preservation term moves the latent far from the representation and makes it much harder to diffuse than the frozen RAE (FID-10K \FTSEabs{} vs.\ 19.4).
+\end{abstract}
+
+\section{Introduction}
+Latent diffusion models trade pixel fidelity for a latent space that a denoiser can model efficiently~\citep{rombach2022ldm,peebles2023dit}.
+RAEs~\citep{zheng2026rae} replace the usual VAE by a frozen, pretrained representation encoder (DINOv2~\citep{oquab2024dinov2}, SigLIP2~\citep{tschannen2025siglip2}, MAE~\citep{he2022mae}) and a ViT decoder, and show that diffusion transformers converge quickly on such semantic latents.
+Representation latents concentrate their energy at low spatial frequencies~\citep{fan2026prism}, but energy is not usage: a small high-frequency band may still carry information the decoder relies on.
+This matters for \emph{diffusability}~\citep{skorokhodov2025diffusability}: denoising proceeds roughly coarse-to-fine~\citep{dieleman2024spectral,rissanen2023heat}, so latent content that lives in high frequencies but controls coarse image structure is generated late and noisily.
+Skorokhodov et al.~\citep{skorokhodov2025diffusability} found inordinate high-frequency components in convolutional AE latents and proposed scale-equivariance (SE) regularization: the decoder must map a downsampled latent to the downsampled image.
+
+We study the same question for RAEs.
+Our contributions:
+(i) a probe that attenuates DCT bands of the latent and separately measures coarse-structure and fine-detail RGB errors, applied to three RAEs;
+(ii) a paired, same-batch comparison of decoder fine-tuning with and without SE on the frozen DINOv2-B encoder;
+(iii) an encoder-side SE study in which the latent spectrum itself changes, followed by DiT training on each latent space with an identical budget.
+
+\section{Method}
+\label{sec:method}
+\paragraph{Latent spectra and band probes.}
+For each RAE we take the normalized $16{\times}16{\times}768$ latent $z$ that the diffusion model sees.
+Following~\citep{skorokhodov2025diffusability}, the \emph{frequency profile} is the zigzag-ordered amplitude $A_{uv}=|D_{uv}/D_{00}|$ of $8{\times}8$ blockwise DCTs, computed per channel; RGB is anti-alias-downsampled to the same $16{\times}16$ grid.
+Because a few RAE blocks have near-zero DC terms, we report the median and interquartile range over images, channels and blocks rather than the mean.
+For the probe we apply an orthonormal $16{\times}16$ DCT per channel, sort the 255 non-DC coefficients by radial frequency and split them into low/mid/high bands of 85 coefficients.
+We scale one band by $(1-\alpha)$, decode, and measure two RMSEs on a 0--255 scale: \emph{coarse} structure, between anti-aliased $2{\times}$-downsampled reconstruction and image, and \emph{detail}, between the residuals $x-\mathrm{up}(\mathrm{down}(x))$.
+$\dc$ and $\dd$ denote the increases over $\alpha{=}0$.
+All probes use 200 held-out ImageNet validation images; 95\% CIs are image-level bootstraps (10k resamples) of per-image paired differences.
+
+\paragraph{Scale-equivariance loss.}
+Our RAE decoders have a fixed $16{\times}16$ input grid, so we implement SE as
+$\mathcal{L}_{\mathrm{SE}}=\ell\big(\mathrm{down}(\mathrm{Dec}(\mathrm{up}(\mathrm{avgpool}_2(z)))),\,\mathrm{down}(x)\big)$,
+where $\mathrm{avgpool}_2$ maps the latent to $8{\times}8$, $\mathrm{up}$ is bilinear back to $16{\times}16$, and $\ell$ is L1+LPIPS~\citep{zhang2018lpips}.
+The total loss is $\ell(\mathrm{Dec}(z),x)+\lambda\,\mathcal{L}_{\mathrm{SE}}$ with $\lambda=0.5$; the control uses $\lambda=0$.
+
+\paragraph{Training protocol.}
+We start from the official DINOv2-B (with registers~\citep{darcet2024registers}) RAE and its ViT-XL decoder and train on a 108{,}943-image ImageNet subset at $256^2$.
+Each experiment fine-tunes \emph{both arms in one process}: the arms share initial weights, minibatches, encoder-noise draws (RAE noise augmentation, $\tau{=}0.8$) and number of updates.
+We use AdamW, batch size 64 and cosine decay, and no GAN loss in either arm.
+\emph{Decoder-side} runs freeze the encoder and train the decoder for 8k steps (lr $5{\times}10^{-5}$).
+\emph{Encoder-side} runs train the encoder and decoder jointly for 6k steps.
+For each resulting latent space we recompute per-position latent variances and train the repository's DiT$^{\mathrm{DH}}$-S (196M parameters) with flow matching for 20.4k iterations at batch 256, using the same budget for every latent space.
+We report EMA FID-10K (10 samples per class, 50-step Euler, no guidance) against ImageNet-val statistics~\citep{heusel2017fid}.
+
+\section{Results}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig1.pdf}
+\vspace{-1.3em}
+\caption{\textbf{(a)} Latent frequency profiles of pretrained RAEs vs.\ RGB (median, IQR bands). \textbf{(b)} Coarse-structure RMSE increase $\dc$ when one DCT band of the latent is removed before decoding ($\alpha{=}1$; 95\% CI).}
+\label{fig:probe}
+\vspace{-0.8em}
+\end{figure}
+
+\begin{table}[t]
+\caption{Pretrained RAEs. Energy is the share of non-DC latent energy per band. $\dc$/$\dd$: RMSE increase (0--255) when the high band is removed; their 95\% CIs are within $\pm0.5$ (Fig.~\ref{fig:probe}b shows all CIs).}
+\label{tab:probe}
+\centering\small
+\setlength{\tabcolsep}{4.5pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+RAE encoder & energy low / mid / high & PSNR & LPIPS & coarse RMSE & $\dc$ (high) & $\dd$ (high) & $\dc$ (low) \\
+\midrule
+DINOv2-B  & 0.72 / 0.16 / 0.12 & 18.82 & 0.255 & 23.15 & 3.53 & 0.10 & 33.1 \\
+MAE-B     & 0.65 / 0.20 / 0.15 & 28.16 & 0.111 & \phantom{0}5.26 & 8.36 & 1.74 & 44.3 \\
+SigLIP2-B & 0.50 / 0.26 / 0.23 & 19.06 & 0.253 & 22.97 & 4.89 & 0.46 & 26.8 \\
+\bottomrule
+\end{tabular}}
+\vspace{-0.6em}
+\end{table}
+
+\paragraph{RAE latents are high-frequency heavy, and the decoder uses that band for coarse structure.}
+Fig.~\ref{fig:probe}a reproduces the observation of~\citep{skorokhodov2025diffusability} for RAEs.
+At zigzag index 32 the normalized amplitude is 0.011 for RGB but 0.084, 0.173 and 0.198 for DINOv2-B, MAE-B and SigLIP2-B.
+In the $16{\times}16$ band split (Tab.~\ref{tab:probe}), DINOv2-B has the most low-frequency energy (72\%) and SigLIP2-B the least (50\%).
+The decoders depend on the high band unequally.
+Removing it raises DINOv2-B's coarse error by only 15\% (+3.5 over 23.2), while MAE-B's grows by 159\% (+8.4 over 5.3), making it the most dependent.
+For DINOv2-B the detail error barely moves ($\dd{=}0.10$): the GAN-trained decoder keeps hallucinating plausible texture, but colors, object positions and shapes drift at the block level.
+MAE-B also loses detail ($\dd{=}1.74$), and its $\dc$ correlates with the image's own detail energy (Spearman 0.41 vs.\ 0.17 for DINOv2-B), so texture-rich images suffer most.
+Per removed coefficient, the high band is not negligible: it costs 0.042 (DINOv2-B) to 0.098 (MAE-B) RMSE per coefficient, against 0.31--0.52 for the low band.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/fig2.pdf}
+\vspace{-1.3em}
+\caption{\textbf{(a)} Decoder-side SE (frozen DINOv2-B encoder): $\dc$ under high-band attenuation $\alpha$ (95\% CI). \textbf{(b)} Encoder-side SE: latent spectra of the jointly fine-tuned encoders, in the style of~\citep{skorokhodov2025diffusability} (Fig.~4). \textbf{(c)} DiT$^{\mathrm{DH}}$-S convergence on each latent space under an identical budget.}
+\label{fig:se}
+\vspace{-0.8em}
+\end{figure}
+
+\begin{table}[t]
+\caption{Scale equivariance on the DINOv2-B RAE. $E_{\mathrm{high}}$: high-band share of latent energy. $\dc$ at $\alpha{=}1$. FID-10K of DiT$^{\mathrm{DH}}$-S at 5k/10k/15k/20k iterations. Decoder-side arms share the vanilla latent space, so they share its DiT.}
+\label{tab:se}
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llcccccc}
+\toprule
+& Arm & PSNR & LPIPS & $E_{\mathrm{high}}$ & $\dc$ & paired $\Delta\dc$ [95\% CI] & FID-10K @ 5k / 10k / 15k / 20k \\
+\midrule
+& vanilla RAE        & 18.82 & 0.255 & 0.121 & 3.53 & -- & 215.9 / 57.8 / 28.0 / \textbf{19.4} \\
+\midrule
+\multirow{2}{*}{\rotatebox{90}{\scriptsize dec.}}
+& Dec-FT             & 19.88 & 0.238 & 0.121 & 3.21 & -- & \multirow{2}{*}{(same latents as vanilla)} \\
+& Dec-FT+SE          & 19.84 & 0.240 & 0.121 & \textbf{2.59} & $-0.61$ [$-0.76$, $-0.47$] & \\
+\midrule
+\multirow{2}{*}{\rotatebox{90}{\scriptsize enc.}}
+& Enc-FT             & 27.51 & 0.089 & 0.238 & 9.13 & -- & 204.0 / 97.2 / 84.9 / 78.0 \\
+& Enc-FT+SE          & 26.39 & 0.107 & \textbf{0.176} & \textbf{7.49} & $-1.64$ [$-1.71$, $-1.57$] & \textbf{163.2} / \textbf{92.2} / \textbf{81.3} / \FTSEtwenty \\
+\bottomrule
+\end{tabular}}
+\vspace{-0.6em}
+\end{table}
+
+\paragraph{Decoder-side SE makes the decoder robust without changing the latent.}
+With the encoder frozen, SE lowers the decoder's dependence on the high band at every strong attenuation (Fig.~\ref{fig:se}a, Tab.~\ref{tab:se}).
+At $\alpha{=}1$, $\dc$ drops from 3.21 to 2.59 (paired $-0.61$, CI $[-0.76,-0.47]$); at $\alpha{=}0.75$ it drops by $-0.30$ $[-0.41,-0.17]$; and at $\alpha\le0.5$ the difference is not significant.
+The cost on clean reconstructions is small but significant: PSNR $-0.04$\,dB $[-0.07,-0.01]$ and LPIPS $+0.002$.
+The $256^2$ training loss is likewise 1\% higher, the expected price of also decoding low-passed latents.
+The robustness is broad rather than band-specific.
+Zeroing single zigzag bins of 16 coefficients reduces $\dc$ by 5--11\% in most bins, and the largest gain comes from aggressive low-pass decoding: keeping only the first 32 zigzag coefficients, SE lowers $\dc$ by $5.5$ $[4.8,6.2]$.
+Because the encoder is frozen, the latent spectrum and hence the diffusion target are unchanged.
+
+\paragraph{Encoder-side SE changes the spectrum, but the representation must move.}
+Our first encoder-side run kept a preservation term $\|z-z_{\mathrm{frozen}}\|^2$ (weight 1, encoder lr $10^{-5}$).
+The encoder then barely moved (drift MSE 0.014--0.021 in units of the latent variance), $E_{\mathrm{high}}$ stayed at 0.123 vs.\ 0.121, and the SE effect was again absorbed by the decoder ($\dc$ 3.84$\rightarrow$2.92).
+Dropping the preservation term (encoder lr $5{\times}10^{-5}$), as in the original whole-AE fine-tuning, does change the spectrum (Fig.~\ref{fig:se}b).
+Reconstruction-only fine-tuning (Enc-FT) almost doubles the high-band share (0.121$\rightarrow$0.238) while raising PSNR to 27.5: the encoder becomes a pixel autoencoder that stores detail in high frequencies.
+SE holds this back to 0.176 (paired $-0.062$), pulls the profile toward RGB at every index (amplitude at index 32: 0.345$\rightarrow$0.260), and lowers $\dc$ by 1.64, at a cost of 1.1\,dB PSNR.
+
+\paragraph{Diffusability.}
+Under the same DiT budget, Enc-FT+SE converges faster than Enc-FT (Fig.~\ref{fig:se}c): FID-10K is 163 vs.\ 204 at 5k iterations, and the gap narrows to 92 vs.\ 97 and 81 vs.\ 85 later.
+This mirrors the faster convergence reported in~\citep{skorokhodov2025diffusability}.
+Both fine-tuned latents, however, are far worse than the frozen RAE (19.4 at 20k).
+Free encoder fine-tuning drifted the latent far from DINOv2 (normalized drift MSE $\approx$4.6), and that loss of semantic structure costs much more diffusability than SE recovers.
+
+\section{Discussion and limitations}
+For RAEs, energy at high latent frequencies is small but used: the decoder reads coarse structure (block colors and positions) from it, most strongly for MAE-B.
+SE is a cheap way to make the decoder tolerant to missing or noisy high frequencies, which is the failure mode of early-step DiT samples.
+To improve the \emph{latent} itself, however, SE has to act on the encoder, and with an RAE encoder that is in direct tension with keeping the representation.
+An intermediate preservation strength, or SE through a light adapter on the frozen encoder, is the natural next step.
+Our evidence has several limits.
+We use a single seed per arm, one SE strength ($\lambda{=}0.5$), a 109k-image training subset, a small DiT trained for 20k iterations and FID-10K.
+The later FID differences between Enc-FT and Enc-FT+SE (3--5 points) are within plausible seed noise.
+Our fine-tuning omits the GAN loss of the original RAE decoder, so absolute fidelity is not comparable to the released models.
+
+\small
+\begin{thebibliography}{99}
+\setlength{\itemsep}{0pt}
+\bibitem{zheng2026rae} B.~Zheng, N.~Ma, S.~Tong, and S.~Xie. Diffusion transformers with representation autoencoders. In \emph{ICLR}, 2026.
+\bibitem{fan2026prism} Fan et al. The prism hypothesis: Harmonizing semantic and pixel representations via unified autoencoding. In \emph{ECCV}, 2026.
+\bibitem{skorokhodov2025diffusability} I.~Skorokhodov, S.~Girish, B.~Hu, W.~Menapace, Y.~Li, R.~Abdal, S.~Tulyakov, and A.~Siarohin. Improving the diffusability of autoencoders. In \emph{ICML}, 2025.
+\bibitem{oquab2024dinov2} M.~Oquab et al. DINOv2: Learning robust visual features without supervision. \emph{TMLR}, 2024.
+\bibitem{darcet2024registers} T.~Darcet, M.~Oquab, J.~Mairal, and P.~Bojanowski. Vision transformers need registers. In \emph{ICLR}, 2024.
+\bibitem{he2022mae} K.~He, X.~Chen, S.~Xie, Y.~Li, P.~Doll{\'a}r, and R.~Girshick. Masked autoencoders are scalable vision learners. In \emph{CVPR}, 2022.
+\bibitem{tschannen2025siglip2} M.~Tschannen et al. SigLIP 2: Multilingual vision-language encoders with improved semantic understanding, localization, and dense features. \emph{arXiv:2502.14786}, 2025.
+\bibitem{rombach2022ldm} R.~Rombach, A.~Blattmann, D.~Lorenz, P.~Esser, and B.~Ommer. High-resolution image synthesis with latent diffusion models. In \emph{CVPR}, 2022.
+\bibitem{peebles2023dit} W.~Peebles and S.~Xie. Scalable diffusion models with transformers. In \emph{ICCV}, 2023.
+\bibitem{dieleman2024spectral} S.~Dieleman. Diffusion is spectral autoregression. Blog post, \url{https://sander.ai/2024/09/02/spectral-autoregression.html}, 2024.
+\bibitem{rissanen2023heat} S.~Rissanen, M.~Heinonen, and A.~Solin. Generative modelling with inverse heat dissipation. In \emph{ICLR}, 2023.
+\bibitem{zhang2018lpips} R.~Zhang, P.~Isola, A.~A. Efros, E.~Shechtman, and O.~Wang. The unreasonable effectiveness of deep features as a perceptual metric. In \emph{CVPR}, 2018.
+\bibitem{heusel2017fid} M.~Heusel, H.~Ramsauer, T.~Unterthiner, B.~Nessler, and S.~Hochreiter. GANs trained by a two time-scale update rule converge to a local Nash equilibrium. In \emph{NeurIPS}, 2017.
+\end{thebibliography}
+
+\end{document}
