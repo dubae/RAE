@@ -76,6 +76,30 @@ def update_ema(ema_model, model, decay=0.9999):
         # TODO: Consider applying only to params that require_grad to avoid small numerical changes of pos_embed
         ema_params[name].mul_(decay).add_(param.data, alpha=1 - decay)
 
+class NpyImageDataset(torch.utils.data.Dataset):
+    """uint8 (N,H,W,3) .npy (+ <stem>_labels.npy) -> (PIL image through transform, label)."""
+    def __init__(self, path, transform=None):
+        import numpy as np
+        self.path, self.transform = str(path), transform
+        self.labels = np.load(self.path[:-4] + '_labels.npy')
+        self.arr = None
+    def __len__(self):
+        return len(self.labels)
+    def __getitem__(self, i):
+        import numpy as np
+        from PIL import Image
+        if self.arr is None:  # open lazily per worker
+            self.arr = np.load(self.path, mmap_mode='r')
+        img = Image.fromarray(np.ascontiguousarray(self.arr[i]))
+        return (self.transform(img) if self.transform else img), int(self.labels[i])
+
+
+def build_image_dataset(data_path, transform=None):
+    if str(data_path).endswith('.npy'):
+        return NpyImageDataset(data_path, transform)
+    return ImageFolder(str(data_path), transform=transform)
+
+
 def prepare_dataloader(
     data_path: Path,
     batch_size: int,
@@ -84,7 +108,7 @@ def prepare_dataloader(
     world_size: int,
     transform: List= None,
 ) -> Tuple[DataLoader, DistributedSampler]:
-    dataset = ImageFolder(str(data_path), transform=transform)
+    dataset = build_image_dataset(data_path, transform)
     sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True)
     loader = DataLoader(
         dataset,

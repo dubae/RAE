@@ -226,8 +226,7 @@ def main():
             model.forward = torch.compile(model.forward)
         except:
             print('MODEL FORWARD compile meets error, falling back to no compile')
-    else:
-        raise NotImplementedError('ARGS>COMPILE')
+    # (no-compile allowed: torch.compile needs a C compiler that may be unavailable)
     ema_model = deepcopy(model).to(device)
     ema_model.requires_grad_(False)
     ema_model.eval()
@@ -257,9 +256,9 @@ def main():
         args.data_path, micro_batch_size, num_workers, rank, world_size, transform=stage2_transform
     )
     if do_eval:
-        eval_dataset = ImageFolder(
-            str(eval_data),
-            transform=transforms.Compose([
+        eval_dataset = build_image_dataset(
+            eval_data,
+            transforms.Compose([
                 transforms.Lambda(lambda pil_image: center_crop_arr(pil_image, args.image_size)),
                 transforms.ToTensor(),
             ])
@@ -456,7 +455,7 @@ def main():
                         wandb_utils.log_image(samples, global_step)
                 logger.info("Generating EMA samples done.")
                 model.train()
-            if do_eval and (eval_interval > 0 and global_step % eval_interval == 0):
+            if do_eval and (eval_interval > 0 and global_step > 0 and global_step % eval_interval == 0):
                 logger.info("Starting evaluation...")
                 model.eval()
                 eval_models = [(ema_model_fn, "ema")]
